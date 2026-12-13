@@ -1,0 +1,587 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Brake Lost</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#222}
+canvas{display:block;width:100%;height:100%;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Brake Lost. Drag or use arrow keys to steer a truck with no brakes. Space sounds the horn."></canvas>
+<script>
+(() => {
+const c = document.getElementById('c'), x = c.getContext('2d');
+let S, W, H;
+function resize() {
+  const d = Math.min(devicePixelRatio || 1, 2);
+  c.width = innerWidth * d; c.height = innerHeight * d;
+  S = Math.min(c.width / 360, c.height / 640);
+  W = c.width / S; H = c.height / S;
+}
+addEventListener('resize', resize); resize();
+
+const ROAD = 250, LANE = ROAD / 3, VIEW = 520;   // VIEW: how far ahead things appear
+const LEVELS = [
+  { name: 'MOUNTAIN PASS', len: 9000,  v0: 190, v1: 300, curve: 45, ground: '#4f8a4a', road: '#5b5b66', kinds: ['rock','rock','car','cow'], intro: 'Fallen rocks and lazy cows' },
+  { name: 'CITY RUSH',     len: 11000, v0: 220, v1: 340, curve: 15, ground: '#8d8f9c', road: '#3d3d47', kinds: ['car','car','car','barrier','cow'], intro: 'Heavy traffic and roadworks' },
+  { name: 'SNOW DROP',     len: 12000, v0: 230, v1: 360, curve: 55, ground: '#dfeaf5', road: '#7d8a9c', kinds: ['rock','car','cow','bridge'], intro: 'Ice. Broken bridges. Hit the ramp!' }
+];
+const UPGRADES = [
+  ['steer', 'STEERING', 'Turn faster'],
+  ['armor', 'ARMOUR',   '+1 cargo crate'],
+  ['horn',  'HORN',     'Recharges faster']
+];
+
+let save = { coins: 0, open: 1, stars: [0, 0, 0], steer: 0, armor: 0, horn: 0, pov: 0 };
+try { Object.assign(save, JSON.parse(localStorage.getItem('brakeLost')) || {}); } catch (e) {}
+const store = () => { try { localStorage.setItem('brakeLost', JSON.stringify(save)); } catch (e) {} };
+
+let ac, muted = false;
+function beep(f, d = 0.1, type = 'square', v = 0.07) {
+  if (muted) return;
+  try {
+    ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+    if (ac.state === 'suspended') ac.resume();
+    const o = ac.createOscillator(), g = ac.createGain(), n = ac.currentTime;
+    o.type = type; o.frequency.value = f;
+    g.gain.setValueAtTime(v, n); g.gain.exponentialRampToValueAtTime(0.001, n + d);
+    o.connect(g).connect(ac.destination); o.start(n); o.stop(n + d);
+  } catch (e) {}
+}
+
+let state = 'menu', lv = 0, L, items, dist, px, tx, hp, maxHp, got, horn, air, hurt, shake, speed, result, buttons = [], bits = [];
+const keys = {};
+
+// same seed every time, so each level can be learned
+function build(i) {
+  let s = 1234 + i * 977;
+  const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647;
+  const L = LEVELS[i], out = [];
+  for (let d = 700; d < L.len - 400; d += 270 - i * 10 + rnd() * 110) {
+    const kind = L.kinds[rnd() * L.kinds.length | 0], lane = (rnd() * 3 | 0) - 1;
+    if (kind === 'bridge') { out.push({ kind: 'ramp', d: d - 130, o: lane * LANE }, { kind, d, o: 0 }); d += 200; continue; }
+    out.push({ kind, d, o: lane * LANE, dir: rnd() < 0.5 ? -1 : 1 });
+    const free = lane === 0 ? (rnd() < 0.5 ? -1 : 1) : 0;   // coins mark a safe lane
+    for (let k = 0; k < 3; k++) out.push({ kind: 'coin', d: d + k * 34, o: free * LANE });
+    if (kind === 'barrier' && rnd() < 0.5) out.push({ kind, d, o: -(free || lane) * LANE });
+  }
+  return out;
+}
+
+function start(i) {
+  lv = i; L = LEVELS[i]; items = build(i); bits = []; boost = 0; speed = L.v0; trail = []; lean = 0; lastPx = 0;
+  dist = 0; px = tx = 0; maxHp = 3 + save.armor; hp = maxHp; got = 0; horn = 0; air = 0; hurt = 0; shake = 0;
+  state = 'play'; beep(440, 0.2);
+}
+
+const center = d => W / 2 + Math.sin(d / 520) * L.curve + Math.sin(d / 230) * L.curve * 0.3;
+const TRUCK_Y = () => H - 130;
+const screenY = d => TRUCK_Y() - (d - dist);
+
+let boost = 0;
+const MAX_BOOST = 270;
+function addBoost() {
+  if (state !== 'play') return;
+  boost = Math.min(MAX_BOOST, boost + 45); beep(300 + boost * 2, 0.12, 'sawtooth', 0.09);
+}
+function togglePov() { save.pov = save.pov ? 0 : 1; store(); }
+
+function honk() {
+  if (state !== 'play' || horn > 0) return;
+  horn = 5 - save.horn; beep(220, 0.45, 'sawtooth', 0.12); beep(277, 0.45, 'sawtooth', 0.12);
+  for (const it of items) if ((it.kind === 'cow' || it.kind === 'car') && it.d > dist && it.d < dist + VIEW)
+    it.flee = it.o > 0 ? 1 : it.o < 0 ? -1 : (px > 0 ? -1 : 1);
+}
+
+function damage(n) {
+  if (hurt > 0) return;
+  hp -= n; boost = 0; hurt = 1.2; shake = 1; beep(80, 0.3, 'sawtooth', 0.15);
+  if (navigator.vibrate) navigator.vibrate(100);
+  for (let i = 0; i < 12; i++) bits.push({ x: center(dist) + px, y: TRUCK_Y(), vx: Math.random() * 300 - 150, vy: Math.random() * -250, life: 0.8 });
+  if (hp <= 0) finish(false);
+}
+
+function finish(won) {
+  state = 'end';
+  let stars = 0, pay = got;
+  if (won) {
+    stars = hp >= maxHp ? 3 : hp >= maxHp / 2 ? 2 : 1;
+    pay += hp * 10;
+    save.stars[lv] = Math.max(save.stars[lv], stars);
+    save.open = Math.max(save.open, Math.min(3, lv + 2));
+    beep(660, 0.5, 'triangle', 0.15);
+  }
+  save.coins += pay; store();
+  result = { won, stars, pay };
+}
+
+function update(dt) {
+  boost = Math.max(0, boost - 28 * dt);
+  speed = L.v0 + (L.v1 - L.v0) * Math.min(1, dist / L.len) + boost;
+  dist += speed * dt;
+  const turn = 230 + save.steer * 60;
+  if (keys.ArrowLeft || keys.KeyA) tx = px - 40;
+  if (keys.ArrowRight || keys.KeyD) tx = px + 40;
+  tx = Math.max(-ROAD / 2 + 20, Math.min(ROAD / 2 - 20, tx));
+  const want = Math.max(-turn, Math.min(turn, (tx - px) * 12));
+  if (lv === 2) { update.vx = (update.vx || 0) + (want - (update.vx || 0)) * Math.min(1, dt * 4); px += update.vx * dt; }  // ice
+  else px += want * dt;
+  horn -= dt; air -= dt; hurt -= dt;
+
+  for (const it of items) {
+    const ahead = it.d - dist;
+    if (it.done || ahead > VIEW + 100 || ahead < -150) continue;
+    if (it.kind === 'car') it.d += 40 * dt;                         // traffic rolls the same way
+    if (it.kind === 'cow' && !it.flee && ahead < 420 && ahead > 190) {             // cows wander across
+      it.o += it.dir * 35 * dt;
+      if (Math.abs(it.o) > LANE) it.dir = -Math.sign(it.o);
+    }
+    if (it.flee) it.o += it.flee * 220 * dt;
+    const dx = Math.abs(it.o - px), dy = Math.abs(it.d - dist);
+    if (it.kind === 'coin') { if (dx < 30 && dy < 34) { it.done = true; got++; beep(1200, 0.06, 'sine'); } }
+    else if (it.kind === 'ramp') { if (dx < 40 && dy < 30) { it.done = true; air = 1; beep(500, 0.3, 'triangle'); } }
+    else if (it.kind === 'bridge') { if (dy < 30 && air <= 0) { it.done = true; damage(2); } }
+    else if (air <= 0 && hurt <= 0 && dx < 36 && dy < 46) { it.done = true; damage(1); }
+    if (state !== 'play') return;
+  }
+  if (dist >= L.len) finish(true);
+}
+
+// ---- art: sprites are painted once, then reused ----
+function sprite(w, h, fn) {
+  const k = 3, el = document.createElement('canvas'); el.width = w * k; el.height = h * k;
+  const g = el.getContext('2d'); g.scale(k, k); g.translate(w / 2, h / 2); fn(g);
+  return { el, w, h };
+}
+function rr(g, a, b, w, h, r, col) {
+  g.fillStyle = col; g.beginPath(); g.moveTo(a + r, b);
+  g.arcTo(a + w, b, a + w, b + h, r); g.arcTo(a + w, b + h, a, b + h, r); g.arcTo(a, b + h, a, b, r); g.arcTo(a, b, a + w, b, r); g.fill();
+}
+const across = (g, w, stops) => { const l = g.createLinearGradient(-w / 2, 0, w / 2, 0); stops.forEach((s, i) => l.addColorStop(i / (stops.length - 1), s)); return l; };
+const oval = (g, a, b, rx, ry, col) => { g.fillStyle = col; g.beginPath(); g.ellipse(a, b, rx, ry, 0, 0, 7); g.fill(); };
+let seed = 7;
+const R = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
+const paint = (dark, mid, light) => sprite(48, 76, g => {
+  for (const a of [-19, 14]) for (const b of [-22, 14]) rr(g, a, b, 5, 14, 2, '#111');
+  rr(g, -17, -32, 34, 64, 11, across(g, 34, [dark, mid, light, mid, dark]));
+  rr(g, -13, -14, 26, 14, 5, '#15202b');                 // windscreen
+  rr(g, -12, 14, 24, 9, 3, '#15202b');
+  rr(g, -13, 0, 26, 14, 3, across(g, 26, [mid, light, mid]));
+  g.fillStyle = 'rgba(255,255,255,.28)'; g.beginPath(); g.moveTo(-10, -13); g.lineTo(0, -13); g.lineTo(-8, -2); g.lineTo(-11, -2); g.fill();
+  for (const a of [-13, 7]) { rr(g, a, -31, 6, 3, 1, '#fff6c8'); rr(g, a, 28, 6, 3, 1, '#c0161e'); }
+  for (const a of [-20, 17]) rr(g, a, -11, 3, 6, 1, dark);
+});
+const CARS = [paint('#5c0f12', '#b3252b', '#e2555a'), paint('#0d2547', '#1f4f8f', '#4d86c9'), paint('#55585e', '#aeb3ba', '#e8ebef')];
+
+const CAB = sprite(48, 44, g => {
+  for (const a of [-22, 17]) rr(g, a, -9, 5, 16, 2, '#0d0d0d');
+  rr(g, -19, -20, 38, 38, 8, across(g, 38, ['#4d0d10', '#a81d24', '#d9464b', '#a81d24', '#4d0d10']));
+  rr(g, -15, -11, 30, 11, 4, '#121c27');
+  g.fillStyle = 'rgba(255,255,255,.3)'; g.fillRect(-11, -10, 6, 9);
+  rr(g, -13, 3, 26, 12, 4, across(g, 26, ['#8f171d', '#d9464b', '#8f171d']));
+  for (const a of [-15, 8]) rr(g, a, -20, 7, 4, 1.5, '#fff6c8');
+  for (const a of [-23, 20]) rr(g, a, -8, 3, 9, 1, '#222');
+});
+const BED = sprite(52, 56, g => {
+  for (const a of [-25, 20]) for (const b of [-18, 6]) rr(g, a, b, 5, 17, 2, '#0d0d0d');
+  rr(g, -21, -27, 42, 54, 3, '#3a3d42');
+  for (let a = -18; a < 18; a += 6) { g.fillStyle = a % 12 ? '#5b432c' : '#695035'; g.fillRect(a, -24, 5.4, 48); }
+  for (const a of [-17, 11]) rr(g, a, 24, 6, 3, 1, '#d11a22');
+});
+const CRATE = sprite(18, 16, g => {
+  rr(g, -8, -7, 16, 14, 1, across(g, 16, ['#8a6233', '#c4935a', '#8a6233']));
+  g.strokeStyle = '#5a3c1c'; g.lineWidth = 1.2; g.strokeRect(-7, -6, 14, 12); g.beginPath(); g.moveTo(-7, -6); g.lineTo(7, 6); g.stroke();
+});
+const ROCK = sprite(60, 60, g => {
+  seed = 11;
+  const poly = (r, col, dx, dy) => { g.fillStyle = col; g.beginPath(); for (let i = 0; i < 9; i++) { const a = i / 9 * 6.283, k = r * (0.75 + R() * 0.35); g.lineTo(dx + Math.cos(a) * k, dy + Math.sin(a) * k); } g.fill(); };
+  poly(26, '#3f3832', 0, 0); poly(20, '#6c6259', -3, -3); poly(10, '#8d8378', -7, -7);
+  for (let i = 0; i < 30; i++) { g.fillStyle = R() < 0.5 ? '#0004' : '#fff2'; g.fillRect(R() * 32 - 16, R() * 32 - 16, 2, 2); }
+});
+const COW = sprite(68, 40, g => {          // faces right
+  for (const a of [-20, 8]) for (const b of [-15, 9]) rr(g, a, b, 6, 6, 2, '#2b2420');
+  oval(g, -4, 0, 24, 13, '#e9e4da'); oval(g, -14, -3, 8, 7, '#2b2420'); oval(g, 3, 5, 9, 6, '#2b2420'); oval(g, -4, -9, 5, 3, '#2b2420');
+  g.strokeStyle = '#2b2420'; g.lineWidth = 2; g.beginPath(); g.moveTo(-27, 0); g.quadraticCurveTo(-33, 3, -32, 10); g.stroke();
+  oval(g, 22, 0, 9, 7, '#e9e4da'); oval(g, 28, 0, 4, 5, '#c99b93'); oval(g, 19, -8, 3, 4, '#2b2420'); oval(g, 19, 8, 3, 4, '#2b2420');
+});
+const tree = (cols, n) => sprite(64, 64, g => {
+  seed = 31 + n;
+  cols.forEach((col, layer) => { for (let i = 0; i < 16 - layer * 3; i++) { const a = R() * 7, d = R() * (19 - layer * 5); oval(g, Math.cos(a) * d - layer * 3, Math.sin(a) * d - layer * 3, 10 - layer * 2, 10 - layer * 2, col); } });
+});
+const pine = sprite(64, 64, g => {
+  const star = (r, col) => { g.fillStyle = col; g.beginPath(); for (let i = 0; i < 18; i++) { const a = i / 18 * 6.283, k = i % 2 ? r * 0.55 : r; g.lineTo(Math.cos(a) * k, Math.sin(a) * k); } g.fill(); };
+  star(29, '#1d3b33'); star(21, '#2e564a'); star(14, '#b9ccd6'); star(7, '#f4f8fb');
+});
+const roof = col => sprite(56, 72, g => {
+  rr(g, -26, -34, 52, 68, 2, '#2a2b30'); rr(g, -23, -31, 46, 62, 1, col);
+  rr(g, -16, -22, 14, 14, 1, '#777c85'); oval(g, -9, -15, 5, 5, '#3b3e45'); rr(g, 4, 4, 14, 20, 1, '#60656e');
+  g.fillStyle = '#0003'; for (let b = -28; b < 30; b += 9) g.fillRect(-23, b, 46, 1);
+});
+const SCENERY = [[tree(['#1f3d22', '#33592c', '#4d7a38'], 1), tree(['#27421f', '#3f6330', '#5d8440'], 2)], [roof('#6e7077'), roof('#7d5f54'), roof('#546270')], [pine]];
+const BARRIER = sprite(66, 30, g => {
+  rr(g, -31, -9, 62, 18, 3, '#d9d5cc'); g.save(); g.beginPath(); g.rect(-31, -9, 62, 18); g.clip();
+  g.fillStyle = '#d2601a'; for (let a = -44; a < 40; a += 18) { g.beginPath(); g.moveTo(a, 9); g.lineTo(a + 10, -9); g.lineTo(a + 19, -9); g.lineTo(a + 9, 9); g.fill(); }
+  g.restore(); oval(g, -26, 0, 4, 4, '#ffb52e'); oval(g, 26, 0, 4, 4, '#ffb52e');
+});
+const RAMP = sprite(74, 62, g => {
+  const l = g.createLinearGradient(0, -28, 0, 28); l.addColorStop(0, '#c9ced6'); l.addColorStop(1, '#4a4f58');
+  rr(g, -34, -28, 68, 56, 3, l); g.fillStyle = '#0003'; for (let b = -22; b < 28; b += 8) g.fillRect(-28, b, 56, 2);
+  for (const a of [-34, 28]) for (let b = -28; b < 28; b += 8) rr(g, a, b, 6, 4, 0, '#f2b705');
+});
+const COIN = sprite(22, 22, g => {
+  oval(g, 0, 0, 9, 9, '#8a6208'); oval(g, -0.5, -0.5, 7.8, 7.8, '#e8b42a'); oval(g, -1, -1, 5, 5, '#c99416'); oval(g, -3, -3, 2, 2, '#fff3c0');
+});
+function noise(base, specks, n) {
+  const el = document.createElement('canvas'); el.width = el.height = 128;
+  const g = el.getContext('2d'); g.fillStyle = base; g.fillRect(0, 0, 128, 128); seed = 99;
+  for (let i = 0; i < n; i++) { g.fillStyle = specks[i % specks.length]; const s = 1 + R() * 2; g.fillRect(R() * 128, R() * 128, s, s); }
+  return x.createPattern(el, 'repeat');
+}
+const GROUND = [noise('#47603a', ['#3a5130', '#587247', '#6a7a4a'], 1400), noise('#55565c', ['#4a4b51', '#64656b'], 700), noise('#dbe4ec', ['#c9d5e0', '#f3f7fa'], 900)];
+const TAR = [noise('#45464b', ['#3a3b40', '#55565c', '#2f3034'], 1600), noise('#35363c', ['#2b2c31', '#45464d'], 1600), noise('#5a636e', ['#4c545e', '#77838f', '#aebbc7'], 1400)];
+
+function put(s, a, y, rot = 0, k = 1, flip = 1) {
+  x.save(); x.translate(a, y); x.rotate(rot); x.scale(k * flip, k); x.drawImage(s.el, -s.w / 2, -s.h / 2, s.w, s.h); x.restore();
+}
+const shadow = (a, y, rx, ry) => oval(x, a + 7, y + 8, rx, ry, 'rgba(0,0,0,.28)');
+
+// ---- drawing ----
+function box(px0, y, w, h, col, r = 6) { rr(x, px0, y, w, h, Math.min(r, w / 2, h / 2), col); }
+function disc(a, b, r, col) { oval(x, a, b, r, r, col); }
+function text(s, a, b, size, col = '#fff', align = 'center') {
+  x.font = `800 ${size}px "Arial Narrow","Roboto Condensed",system-ui,sans-serif`; x.textAlign = align; x.textBaseline = 'middle';
+  x.fillStyle = 'rgba(0,0,0,.6)'; x.fillText(s, a + 1.5, b + 2);
+  x.fillStyle = col; x.fillText(s, a, b);
+}
+function button(a, b, w, h, col, label, size, fn) {
+  box(a, b, w, h, col, 8); if (label) text(label, a + w / 2, b + h / 2, size);
+  buttons.push({ a, b, w, h, fn });
+}
+
+function drawItem(it) {
+  const y = screenY(it.d), a = center(it.d) + it.o;
+  if (y < -80 || y > H + 80 || (it.done && it.kind === 'coin')) return;
+  if (it.kind === 'coin') { shadow(a, y, 7, 5); put(COIN, a, y); }
+  else if (it.kind === 'rock') { shadow(a, y, 24, 20); put(ROCK, a, y, it.d % 7); }
+  else if (it.kind === 'car') { shadow(a, y, 19, 32); put(CARS[it.dir + 1], a, y, (it.flee || 0) * 0.2); }
+  else if (it.kind === 'cow') { shadow(a, y, 27, 13); put(COW, a, y, 0, 1, it.flee || it.dir); }
+  else if (it.kind === 'barrier') { shadow(a, y, 30, 9); put(BARRIER, a, y); }
+  else if (it.kind === 'ramp') put(RAMP, a, y);
+  else if (it.kind === 'bridge') {
+    const l = x.createLinearGradient(0, y - 34, 0, y + 34); l.addColorStop(0, '#05080d'); l.addColorStop(0.6, '#12283c'); l.addColorStop(1, '#2b4a66');
+    x.fillStyle = l; x.beginPath();
+    for (let i = 0; i <= 12; i++) x.lineTo(a - ROAD / 2 - 12 + i * (ROAD + 24) / 12, y - 34 + (i % 2) * 7);
+    for (let i = 12; i >= 0; i--) x.lineTo(a - ROAD / 2 - 12 + i * (ROAD + 24) / 12, y + 34 - ((i + 1) % 2) * 8);
+    x.fill();
+  }
+}
+
+let lean = 0, lastPx = 0, trail = [];
+function truck(a, y, dt) {
+  const vx = (px - lastPx) / Math.max(dt, 0.001); lastPx = px;
+  lean += (Math.max(-0.22, Math.min(0.22, vx / 900)) - lean) * Math.min(1, dt * 10);
+  const lift = air > 0 ? Math.sin((1 - air) * Math.PI) : 0, k = 1 + lift * 0.35;
+  if (state === 'play') {
+    // skid marks while turning hard, and dust or snow off the back wheels
+    trail.push({ d: dist - 30, o: px, skid: Math.abs(vx) > 130 && air <= 0 });
+    if (trail.length > 45) trail.shift();
+    if (Math.random() < 0.6 && air <= 0) bits.push({ x: a + (Math.random() - 0.5) * 36, y: y + 40, vx: (Math.random() - 0.5) * 40, vy: 90, life: 0.5, soft: true });
+  }
+  x.strokeStyle = 'rgba(15,15,15,.35)'; x.lineWidth = 6;
+  for (let i = 1; i < trail.length; i++) if (trail[i].skid) for (const side of [-17, 17]) {
+    const p = trail[i - 1], q = trail[i]; x.beginPath(); x.moveTo(center(p.d) + p.o + side, screenY(p.d)); x.lineTo(center(q.d) + q.o + side, screenY(q.d)); x.stroke();
+  }
+  shadow(a + lift * 18, y + lift * 22, 24, 44);
+  x.save(); x.translate(a, y); x.rotate(lean); x.scale(k, k);
+  if (hurt > 0 && Math.floor(hurt * 12) % 2) x.globalAlpha = 0.45;
+  put(BED, 0, 16);
+  for (let i = 0; i < hp; i++) put(CRATE, -9 + (i % 2) * 18, 2 + Math.floor(i / 2) * 16);
+  put(CAB, 0, -28);
+  x.restore();
+}
+
+function ribbon(off, step) {     // points along the road at a given offset from its centre
+  const pts = [];
+  for (let y = -20; y <= H + 20 + step; y += step) pts.push([center(dist + TRUCK_Y() - y) + off, y]);
+  return pts;
+}
+function line(off, w, col, dash) {
+  x.strokeStyle = col; x.lineWidth = w; x.setLineDash(dash || []); x.lineDashOffset = -(dist % 56);
+  x.beginPath(); ribbon(off, 14).forEach(p => x.lineTo(p[0], p[1])); x.stroke(); x.setLineDash([]);
+}
+function scroll(pattern) { x.save(); x.translate(0, dist % 128); x.fillStyle = pattern; x.fill(); x.restore(); }
+
+function scene() {
+  x.beginPath(); x.rect(0, -148, W, H + 168); scroll(GROUND[lv]);
+  x.save(); x.beginPath();
+  const l = ribbon(-ROAD / 2 - 14, 14), r = ribbon(ROAD / 2 + 14, 14);
+  l.concat(r.reverse()).forEach(p => x.lineTo(p[0], p[1]));
+  x.fillStyle = ['#7a6a52', '#8b8d93', '#aab8c6'][lv]; x.fill(); x.restore();
+  x.beginPath();
+  ribbon(-ROAD / 2, 14).concat(ribbon(ROAD / 2, 14).reverse()).forEach(p => x.lineTo(p[0], p[1]));
+  x.save(); x.translate(0, dist % 128); x.fillStyle = TAR[lv]; x.fill(); x.restore();
+  line(-ROAD / 2 + 6, 3, 'rgba(235,235,225,.75)'); line(ROAD / 2 - 6, 3, 'rgba(235,235,225,.75)');
+  line(-LANE / 2, 3, 'rgba(235,235,225,.55)', [26, 30]); line(LANE / 2, 3, 'rgba(235,235,225,.55)', [26, 30]);
+  for (const side of [-1, 1]) {                 // guard rail
+    line(side * (ROAD / 2 + 12) + 3, 5, 'rgba(0,0,0,.3)'); line(side * (ROAD / 2 + 12), 4, '#b9bec6');
+  }
+  const kinds = SCENERY[lv];
+  for (let k = Math.floor((dist - 250) / 74); k < (dist + H) / 74; k++) {
+    const d = k * 74, y = screenY(d);
+    for (const side of [-1, 1]) {
+      const h = Math.abs(Math.sin(k * 12.9 + side * 4.1) * 1000);
+      const a = center(d) + side * (ROAD / 2 + 48 + h % 26), s = kinds[(h * 7 | 0) % kinds.length];
+      shadow(a + 4, y + 4, s.w * 0.4, s.h * 0.4); put(s, a, y, lv === 1 ? 0 : h % 6, 0.85 + h % 1 * 0.35);
+    }
+  }
+  const fy = screenY(L.len);
+  if (fy > -40) for (let i = 0; i < 20; i++) for (let j = 0; j < 2; j++) box(center(L.len) - ROAD / 2 + i * ROAD / 20, fy + j * 12, ROAD / 20, 12, (i + j) % 2 ? '#14161a' : '#e9e9e4', 0);
+}
+
+// ---- chase camera (pseudo 3D): art seen from behind ----
+const BACK = 190, FAR = 1100;
+const rearCar = (dark, mid, light) => sprite(64, 52, g => {
+  for (const a of [-28, 17]) rr(g, a, 8, 11, 18, 3, '#0c0c0c');
+  rr(g, -29, -4, 58, 22, 7, across(g, 58, [dark, mid, light, mid, dark]));
+  rr(g, -21, -24, 42, 23, 10, across(g, 42, [dark, mid, dark]));
+  rr(g, -16, -20, 32, 14, 5, '#131d27'); g.fillStyle = '#fff3'; g.fillRect(-12, -18, 8, 10);
+  for (const a of [-26, 15]) rr(g, a, 1, 11, 5, 2, '#e3242b');
+  rr(g, -8, 8, 16, 6, 1, '#e8e8e0');
+});
+const REAR_CARS = [rearCar('#5c0f12', '#b3252b', '#e2555a'), rearCar('#0d2547', '#1f4f8f', '#4d86c9'), rearCar('#55585e', '#aeb3ba', '#e8ebef')];
+const REAR_TRUCK = sprite(84, 80, g => {
+  for (const a of [-39, 25]) rr(g, a, 16, 14, 24, 4, '#0c0c0c');
+  rr(g, -27, -36, 54, 40, 9, across(g, 54, ['#4d0d10', '#a81d24', '#d9464b', '#a81d24', '#4d0d10']));
+  rr(g, -20, -30, 40, 17, 4, '#131d27');
+  rr(g, -36, 2, 72, 22, 3, across(g, 72, ['#2e3136', '#555a62', '#2e3136']));
+  g.fillStyle = '#0005'; for (let a = -26; a < 30; a += 13) g.fillRect(a, 4, 2, 18);
+  for (const a of [-34, 25]) rr(g, a, 14, 9, 7, 2, '#e3242b');
+  rr(g, -10, 14, 20, 7, 1, '#e8e8e0');
+});
+const SIDE_COW = sprite(72, 52, g => {
+  for (const a of [-23, -13, 8, 17]) rr(g, a, 6, 6, 19, 2, '#d8d2c6');
+  oval(g, -4, -1, 27, 15, '#e9e4da'); oval(g, -13, -4, 9, 8, '#2b2420'); oval(g, 6, 3, 8, 6, '#2b2420');
+  oval(g, 24, -11, 10, 9, '#e9e4da'); oval(g, 30, -8, 5, 5, '#c99b93'); oval(g, 25, -14, 1.8, 1.8, '#111'); oval(g, 18, -20, 3, 4, '#2b2420');
+});
+const tall = (w, h, fn) => sprite(w, h, fn);
+const sideTree = tall(70, 100, g => {
+  rr(g, -5, 12, 10, 36, 2, '#4a3323'); seed = 5;
+  for (const [col, r, dy] of [['#1f3d22', 24, 0], ['#33592c', 18, -6], ['#4d7a38', 11, -13]]) for (let i = 0; i < 14; i++) { const a = R() * 7, d = R() * r; oval(g, Math.cos(a) * d, -8 + dy + Math.sin(a) * d, 11, 11, col); }
+});
+const sidePine = tall(70, 110, g => {
+  rr(g, -4, 34, 8, 20, 1, '#3b2a1e');
+  for (let i = 0; i < 4; i++) {
+    const y = 40 - i * 23, w = 32 - i * 6;
+    g.fillStyle = '#23463b'; g.beginPath(); g.moveTo(-w, y); g.lineTo(0, y - 34); g.lineTo(w, y); g.fill();
+    g.fillStyle = '#eef4f8'; g.beginPath(); g.moveTo(-w * 0.45, y - 19); g.lineTo(0, y - 34); g.lineTo(w * 0.45, y - 19); g.fill();
+  }
+});
+const tower = (col, h) => tall(70, h, g => {
+  rr(g, -32, -h / 2, 64, h, 2, col);
+  for (let b = -h / 2 + 8; b < h / 2 - 14; b += 17) for (let a = -26; a < 22; a += 16) { g.fillStyle = (a * 7 + b) % 5 ? '#1b2733' : '#ffd98a'; g.fillRect(a, b, 10, 10); }
+});
+const SIDE = [[sideTree], [tower('#6e7077', 120), tower('#7d5f54', 90), tower('#546270', 150)], [sidePine]];
+
+function chase() {
+  const hz = H * 0.34, base = TRUCK_Y() + 30, c0 = center(dist), cam = px * 0.75;
+  const P = (o, z) => { const f = BACK / (BACK + z); return { x: W / 2 + (center(dist + z) - c0 + o - cam) * f * 1.3, y: hz + (base - hz) * f, f: f * 1.3 }; };
+  const sky = x.createLinearGradient(0, 0, 0, hz);
+  sky.addColorStop(0, ['#3b6ea8', '#2c3550', '#8ea4bd'][lv]); sky.addColorStop(1, ['#c9dcea', '#d89a6b', '#e6eef5'][lv]);
+  x.fillStyle = sky; x.fillRect(-20, -20, W + 40, hz + 20);
+  x.fillStyle = ['#56708a', '#3c4258', '#b4c4d6'][lv]; x.beginPath(); x.moveTo(-20, hz);
+  for (let i = -20; i <= W + 40; i += 30) x.lineTo(i, hz - 22 - Math.abs(Math.sin(i * 0.037 + lv)) * 38);
+  x.lineTo(W + 40, hz); x.fill();
+  x.fillStyle = ['#47603a', '#55565c', '#dbe4ec'][lv]; x.fillRect(-20, hz, W + 40, H - hz + 20);
+
+  const quad = (z1, z2, o1, o2, col) => {
+    const a = P(o1, z1), b = P(o2, z1), cc = P(o2, z2), d = P(o1, z2);
+    x.fillStyle = col; x.beginPath(); x.moveTo(a.x, a.y + 0.6); x.lineTo(b.x, b.y + 0.6); x.lineTo(cc.x, cc.y); x.lineTo(d.x, d.y); x.fill();
+  };
+  const SEG = 40, off = dist % SEG;
+  for (let i = Math.ceil(FAR / SEG); i >= -3; i--) {
+    const z1 = Math.max(-110, i * SEG - off), z2 = i * SEG - off + SEG;
+    if (z2 <= z1) continue;
+    const odd = (Math.floor(dist / SEG) + i) % 2;
+    quad(z1, z2, -ROAD / 2 - 16, ROAD / 2 + 16, ['#7a6a52', '#8b8d93', '#aab8c6'][lv]);
+    quad(z1, z2, -ROAD / 2, ROAD / 2, [['#45464b', '#414247'], ['#35363c', '#323338'], ['#5a636e', '#56606b']][lv][odd]);
+    for (const o of [-ROAD / 2 + 6, ROAD / 2 - 6]) quad(z1, z2, o - 2, o + 2, '#dcdcd2');
+    if (odd) for (const o of [-LANE / 2, LANE / 2]) quad(z1, z2, o - 2, o + 2, '#c4c4bc');
+  }
+
+  // everything standing on the road, painted far to near
+  const list = [];
+  const step = lv === 1 ? 110 : 85;
+  for (let k = Math.ceil((dist - 60) / step); k * step < dist + FAR; k++) for (const side of [-1, 1]) {
+    const h = Math.abs(Math.sin(k * 12.9 + side * 4.1) * 1000);
+    list.push({ z: k * step - dist, o: side * (ROAD / 2 + 70 + h % 40), s: SIDE[lv][(h * 7 | 0) % SIDE[lv].length], k: 1.3 });
+  }
+  for (const it of items) {
+    const z = it.d - dist;
+    if (z > FAR || z < -90 || (it.done && it.kind === 'coin')) continue;
+    list.push({ z, o: it.o, it });
+  }
+  list.push({ z: 0, truck: true });
+  list.sort((a, b) => b.z - a.z);
+  for (const e of list) {
+    if (e.truck) { rearTruck(P(px, 0)); continue; }
+    const it = e.it;
+    if (it && (it.kind === 'bridge' || it.kind === 'ramp')) {
+      const half = it.kind === 'bridge' ? ROAD / 2 + 16 : 36, o = it.kind === 'bridge' ? 0 : e.o;
+      const z1 = Math.max(-110, e.z - 32), z2 = e.z + 32;
+      quad(z1, z2, o - half, o + half, it.kind === 'bridge' ? '#08121f' : '#8b929d');
+      if (it.kind === 'ramp') for (const s of [-34, 26]) quad(z1, z2, o + s, o + s + 8, '#f2b705');
+      continue;
+    }
+    const p = P(e.o, e.z);
+    const [s, k] = !it ? [e.s, e.k] : it.kind === 'car' ? [REAR_CARS[it.dir + 1], 1] : it.kind === 'cow' ? [SIDE_COW, 1] : it.kind === 'rock' ? [ROCK, 1] : it.kind === 'barrier' ? [BARRIER, 1] : [COIN, 1];
+    const w = s.w * k * p.f, h = s.h * k * p.f;
+    x.globalAlpha = Math.min(1, (FAR - e.z) / 250);
+    oval(x, p.x, p.y, w * 0.45, w * 0.1, 'rgba(0,0,0,.3)');
+    const flip = it && it.kind === 'cow' ? (it.flee || it.dir) : 1, lift = it && it.kind === 'coin' ? h * 0.5 : 0;
+    x.save(); x.translate(p.x, p.y - h / 2 - lift); x.scale(flip, 1); x.drawImage(s.el, -w / 2, -h / 2, w, h); x.restore();
+    x.globalAlpha = 1;
+  }
+}
+
+function rearTruck(p) {
+  const lift = air > 0 ? Math.sin((1 - air) * Math.PI) * 80 : 0, w = REAR_TRUCK.w * p.f * 0.9, h = REAR_TRUCK.h * p.f * 0.9;
+  oval(x, p.x, p.y, w * 0.55, 12, 'rgba(0,0,0,.35)');
+  x.save(); x.translate(p.x, p.y - h / 2 - lift); x.rotate(lean);
+  if (hurt > 0 && Math.floor(hurt * 12) % 2) x.globalAlpha = 0.45;
+  x.drawImage(REAR_TRUCK.el, -w / 2, -h / 2, w, h);
+  for (let i = 0; i < hp; i++) put(CRATE, ((i % 3) - 1) * w * 0.22, h * 0.02 - Math.floor(i / 3) * w * 0.19, 0, w / 90);
+  x.restore();
+  if (state === 'play' && air <= 0 && Math.random() < 0.6) bits.push({ x: p.x + (Math.random() - 0.5) * w, y: p.y, vx: (Math.random() - 0.5) * 60, vy: 40, life: 0.45, soft: true });
+}
+
+function boostFx() {
+  if (boost < 20) return;
+  x.strokeStyle = `rgba(255,255,255,${Math.min(0.55, boost / 400)})`; x.lineWidth = 2;
+  for (let i = 0; i < boost / 18; i++) {
+    const side = i % 2 ? 1 : -1, a = W / 2 + side * (W * 0.3 + Math.random() * W * 0.2), b = Math.random() * H;
+    x.beginPath(); x.moveTo(a, b); x.lineTo(a + (save.pov ? side * 14 : 0), b + 30 + boost / 6); x.stroke();
+  }
+}
+
+function draw(now, dt) {
+  x.setTransform(S, 0, 0, S, 0, 0);
+  buttons = [];
+  if (state === 'menu') return menu();
+  x.save(); x.translate((Math.random() - 0.5) * shake * 12, (Math.random() - 0.5) * shake * 12);
+  if (save.pov) {
+    const vx = (px - lastPx) / Math.max(dt, 0.001); lastPx = px; trail = [];
+    lean += (Math.max(-0.12, Math.min(0.12, vx / 1600)) - lean) * Math.min(1, dt * 10);
+    chase();
+  } else {
+    scene();
+    items.forEach(drawItem);
+    truck(center(dist) + px, TRUCK_Y(), dt);
+  }
+  bits.forEach(b => {
+    b.life -= dt; b.vy += (b.soft ? 0 : 600) * dt; b.x += b.vx * dt; b.y += b.vy * dt;
+    if (b.soft) disc(b.x, b.y, (0.55 - b.life) * 18, lv === 2 ? `rgba(255,255,255,${Math.max(0, b.life)})` : `rgba(160,145,125,${Math.max(0, b.life * 0.7)})`);
+    else box(b.x, b.y, 7, 5, '#a9773f', 1);
+  });
+  bits = bits.filter(b => b.life > 0);
+  x.restore();
+  boostFx();
+  const v = x.createRadialGradient(W / 2, H * 0.6, H * 0.25, W / 2, H * 0.6, H * 0.75);
+  v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(1, 'rgba(0,0,0,.45)'); x.fillStyle = v; x.fillRect(0, 0, W, H);
+
+  box(12, 14, W - 24, 10, 'rgba(0,0,0,.4)', 5);
+  box(12, 14, Math.max(10, (W - 24) * Math.min(1, dist / L.len)), 10, '#e8b42a', 5);
+  put(CRATE, 28, 48, 0, 1.4); text(Math.max(0, hp), 46, 49, 22, '#fff', 'left');
+  put(COIN, W - 26, 48, 0, 1.2); text(got, W - 42, 49, 22, '#fff', 'right');
+  text(Math.round((speed || L.v0) / 3) + ' km/h', W / 2, 48, 18);
+  if (state === 'play') {
+    if (dist < 560) { text(L.name, W / 2, H * 0.28, 30, '#e8b42a'); text(L.intro, W / 2, H * 0.28 + 34, 15); text('Drag to steer. Tap to boost!', W / 2, H * 0.28 + 62, 15); }
+    button(W - 92, H - 70, 78, 54, horn > 0 ? 'rgba(60,62,68,.85)' : 'rgba(170,32,38,.9)', horn > 0 ? Math.ceil(horn) : 'HORN', 22, honk);
+    button(14, H - 70, 92, 54, 'rgba(200,110,20,.92)', 'BOOST', 22, addBoost);
+    box(14, H - 84, 92, 8, 'rgba(0,0,0,.5)', 4); if (boost > 1) box(14, H - 84, 92 * boost / MAX_BOOST, 8, '#ffb52e', 4);
+    button(W - 82, 70, 70, 34, 'rgba(30,32,38,.85)', save.pov ? 'TOP VIEW' : '3D VIEW', 15, togglePov);
+  } else end();
+}
+
+function menu() {
+  x.fillStyle = '#1b1d22'; x.fillRect(0, 0, W, H);
+  const cx = W / 2, top = (H - 640) / 2;
+  text('BRAKE LOST', cx, top + 55, 42, '#e8b42a');
+  put(COIN, cx - 26, top + 100, 0, 1.3); text(save.coins, cx - 6, top + 101, 22, '#fff', 'left');
+  LEVELS.forEach((l, i) => {
+    const y = top + 130 + i * 74, open = i < save.open;
+    button(cx - 150, y, 300, 62, open ? '#4a4e59' : '#33353c', '', 0, () => open && start(i));
+    text(open ? l.name : l.name + ' (LOCKED)', cx, y + 21, 20);
+    text(open ? '★'.repeat(save.stars[i]) + '☆'.repeat(3 - save.stars[i]) : 'Finish the level above', cx, y + 45, open ? 17 : 12, '#e8b42a');
+  });
+  text('GARAGE', cx, top + 378, 18, '#9fd0ff');
+  UPGRADES.forEach(([k, name, info], i) => {
+    const y = top + 400 + i * 62, n = save[k], cost = 60 * (n + 1), max = n >= 3, can = !max && save.coins >= cost;
+    button(cx - 150, y, 300, 52, can ? '#2f7d52' : '#3d405b', '', 0, () => {
+      if (!can) return; save.coins -= cost; save[k]++; store(); beep(900, 0.15, 'triangle');
+    });
+    text(name + '  ' + '●'.repeat(n) + '○'.repeat(3 - n), cx - 136, y + 18, 16, '#fff', 'left');
+    text(info, cx - 136, y + 38, 12, '#ddd', 'left');
+    text(max ? 'MAX' : cost + ' coins', cx + 136, y + 26, 18, '#fff', 'right');
+  });
+  button(W - 66, 10, 56, 30, '#3d405b', muted ? 'MUTED' : 'SOUND', 13, () => muted = !muted);
+}
+
+function end() {
+  x.fillStyle = 'rgba(0,0,0,.65)'; x.fillRect(0, 0, W, H);
+  const cx = W / 2, cy = H / 2;
+  text(result.won ? 'DELIVERED!' : 'CARGO DESTROYED', cx, cy - 130, result.won ? 36 : 28, result.won ? '#e8b42a' : '#ff6b6b');
+  if (result.won) text('★'.repeat(result.stars) + '☆'.repeat(3 - result.stars), cx, cy - 80, 44, '#e8b42a');
+  else text('You got ' + Math.round(dist / L.len * 100) + '% of the way', cx, cy - 80, 18);
+  text('+' + result.pay + ' coins', cx, cy - 34, 22);
+  const next = result.won && lv < 2;
+  button(cx - 100, cy + 10, 200, 56, '#2f7d52', next ? 'NEXT LEVEL' : 'DRIVE AGAIN', 22, () => start(next ? lv + 1 : lv));
+  button(cx - 100, cy + 80, 200, 56, '#3d405b', 'GARAGE', 22, () => state = 'menu');
+}
+
+// ---- input ----
+let drag = null;
+const pos = e => ({ x: e.clientX / innerWidth * W, y: e.clientY / innerHeight * H });
+c.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  const p = pos(e);
+  const b = buttons.find(b => p.x >= b.a && p.x <= b.a + b.w && p.y >= b.b && p.y <= b.b + b.h);
+  if (b) { b.fn(); return; }
+  if (state === 'play') drag = { id: e.pointerId, from: p.x, at: px, t: e.timeStamp, moved: 0 };
+});
+c.addEventListener('pointermove', e => {
+  if (!drag || e.pointerId !== drag.id || state !== 'play') return;
+  const by = pos(e).x - drag.from; drag.moved = Math.max(drag.moved, Math.abs(by));
+  if (drag.moved > 8) tx = drag.at + by * 1.4;
+});
+const up = e => {
+  if (!drag || e.pointerId !== drag.id) return;
+  if (e.type === 'pointerup' && drag.moved <= 8 && e.timeStamp - drag.t < 250) addBoost();
+  drag = null;
+};
+addEventListener('pointerup', up); addEventListener('pointercancel', up);
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) honk(); }
+  if (e.code.startsWith('Arrow')) e.preventDefault();
+  if (!e.repeat && (e.code === 'ArrowUp' || e.code === 'KeyW')) addBoost();
+  if (!e.repeat && e.code === 'KeyV') togglePov();
+});
+addEventListener('keyup', e => { keys[e.code] = false; if (/Arrow|Key[AD]/.test(e.code)) tx = px; });
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.033); last = now;
+  if (state === 'play') { if (!keys.freeze) update(dt); }
+  shake = Math.max(0, (shake || 0) - dt * 3);
+  draw(now, dt);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
